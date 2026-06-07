@@ -1,0 +1,726 @@
+from __future__ import annotations
+import os
+import argparse
+import csv
+import json
+import time
+import importlib
+import inspect
+from pathlib import Path
+from typing import Any
+
+import lightning as L
+import torch
+from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint, RichProgressBar
+from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
+
+from rl4co.envs.routing import CVRPEnv, CVRPGenerator, TSPEnv, TSPGenerator
+from rl4co.models import AttentionModel, AttentionModelPolicy, POMO, PPO
+from rl4co.utils import RL4COTrainer
+
+from rl4co.models.rl.reinforce.baselines import (
+    ExponentialBaseline,
+    MeanBaseline,
+    NoBaseline,
+    RolloutBaseline,
+    SharedBaseline,
+    WarmupBaseline,
+)
+
+from fixed_eval import (build_loader_from_tensordict,
+    evaluate_checkpoint_on_loader,
+    load_or_create_fixed_dataset,
+    pick_best_checkpoint_on_fixed_val,
+    save_json,
+    to_float,
+)
+from grpo_rl4co import GRPO
+from p3o_rl4co import P3O
+from scheduler import TemperatureAnnealingCallback
+
+ALGORITHMS = ["grpo_outcome", "p3o", "reinforce", "ppo", "pomo"]
+PROBLEMS = [("tsp", 50), ("tsp", 100), ("cvrp", 50), ("cvrp", 100)]
+
+def configure_runtime(args) -> None:
+    os.environ.setdefault("OMP_NUM_THREADS", str(args.omp_num_threads))
+    os.environ.setdefault("MKL_NUM_THREADS", str(args.omp_num_threads))
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(args.omp_num_threads))
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", str(args.omp_num_threads))
+
+    torch.set_num_threads(args.torch_num_threads)
+    torch.set_num_interop_threads(args.torch_interop_threads)
+
+    if args.matmul_precision != "default":
+        torch.set_float32_matmul_precision(args.matmul_precision)
+
+def _import_qualified_name(name: str):
+    module_name, attr_name = name.rsplit(".", 1)
+    module = importlib.import_module(module_name)
+    return getattr(module, attr_name)
+
+
+def _add_safe_classes_from_module(module_name: str) -> None:
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:
+        return
+
+    safe_objs = []
+    for obj in vars(module).values():
+        if inspect.isclass(obj):
+            safe_objs.append(obj)
+
+    if safe_objs:
+        torch.serialization.add_safe_globals(safe_objs)
+
+
+def register_torch_safe_globals() -> None:
+    """
+    Base allowlist for trusted local Lightning checkpoints used in this benchmark.
+    """
+    safe = [
+        TSPEnv,
+        CVRPEnv,
+        TSPGenerator,
+        CVRPGenerator,
+        AttentionModelPolicy,
+        AttentionModel,
+        POMO,
+        PPO,
+        GRPO,
+        P3O,
+        ExponentialBaseline,
+        MeanBaseline,
+        NoBaseline,
+        RolloutBaseline,
+        SharedBaseline,
+        WarmupBaseline,
+    ]
+    torch.serialization.add_safe_globals(safe)
+
+    # Broad allowlisting for TorchRL / TensorDict spec classes that often appear
+    # inside RL4CO environment/checkpoint objects.
+    for module_name in [
+        "torchrl.data.tensor_specs",
+        "torchrl.data",
+        "tensordict",
+        "tensordict.tensordict",
+    ]:
+        _add_safe_classes_from_module(module_name)
+
+    # Common dynamically-built NumPy dtypes that may show up in some checkpoints
+    try:
+        import numpy as np
+
+        dyn = [type(np.dtype(np.float32))]
+        if hasattr(np, "dtypes") and hasattr(np.dtypes, "Float32DType"):
+            dyn.append(np.dtypes.Float32DType)
+
+        torch.serialization.add_safe_globals(dyn)
+    except Exception:
+        pass
+
+
+def allowlist_checkpoint_globals(ckpt_path: Path | str) -> None:
+    """
+    Inspect a trusted local checkpoint and allowlist any additional globals
+    required by PyTorch's weights_only loader.
+    """
+    get_unsafe = getattr(torch.serialization, "get_unsafe_globals_in_checkpoint", None)
+    if get_unsafe is None:
+        return
+
+    try:
+        names = list(get_unsafe(str(ckpt_path)))
+    except Exception as exc:
+        print(f"[WARN] Could not statically inspect checkpoint globals for {ckpt_path}: {exc!r}", flush=True)
+        names = []
+
+    # Known TorchRL spec class that is causing your current crash.
+    names.append("torchrl.data.tensor_specs.Composite")
+
+    safe_objs = []
+    unresolved = []
+
+    for name in dict.fromkeys(names):
+        try:
+            safe_objs.append(_import_qualified_name(name))
+        except Exception:
+            unresolved.append(name)
+
+    if safe_objs:
+        torch.serialization.add_safe_globals(safe_objs)
+        print(
+            f"[SAFE_GLOBALS] Added {len(safe_objs)} checkpoint-specific globals for {ckpt_path}",
+            flush=True,
+        )
+
+    if unresolved:
+        print(
+            f"[WARN] Could not import some checkpoint globals for {ckpt_path}: {unresolved}",
+            flush=True,
+        )
+
+
+def trusted_load_checkpoint(path: Path | str) -> dict:
+    """
+    Load a local trusted checkpoint with weights_only=False.
+    This is safe here because the checkpoints were generated by your own run.
+    """
+    return torch.load(str(path), map_location="cpu", weights_only=False)
+
+
+def get_checkpoint_epoch_and_step(path: Path | str) -> tuple[int, int]:
+    ckpt = trusted_load_checkpoint(path)
+    epoch = int(ckpt.get("epoch", -1))
+    global_step = int(ckpt.get("global_step", -1))
+    return epoch, global_step
+
+def create_env(problem: str, size: int):
+    if problem == "tsp":
+        return TSPEnv(generator=TSPGenerator(num_loc=size, loc_distribution="uniform"))
+    if problem == "cvrp":
+        return CVRPEnv(generator=CVRPGenerator(num_loc=size, loc_distribution="uniform"))
+    raise ValueError(problem)
+
+
+def common_policy_kwargs(args) -> dict[str, Any]:
+    return {
+        "embed_dim": args.embed_dim,
+        "num_encoder_layers": args.num_encoder_layers,
+        "num_heads": args.num_heads,
+    }
+
+
+def create_model(args, env):
+    common_kwargs = common_policy_kwargs(args)
+    data_kwargs = {
+    "dataloader_num_workers": args.num_workers,
+    }
+    if args.algo == "reinforce":
+        if args.policy_mode == "method_default":
+            return AttentionModel(
+                env,
+                baseline="rollout",
+                policy_kwargs=common_kwargs,
+                batch_size=args.batch_size,
+                train_data_size=args.train_data_size,
+                val_data_size=args.random_val_data_size,
+                test_data_size=args.random_test_data_size,
+                optimizer_kwargs={"lr": args.lr},
+            )
+        policy = AttentionModelPolicy(env_name=env.name, **common_kwargs)
+        return AttentionModel(
+            env,
+            policy=policy,
+            baseline="rollout",
+            batch_size=args.batch_size,
+            train_data_size=args.train_data_size,
+            val_data_size=args.random_val_data_size,
+            test_data_size=args.random_test_data_size,
+            optimizer_kwargs={"lr": args.lr},
+        )
+
+    if args.algo == "pomo":
+        if args.policy_mode == "method_default":
+            return POMO(
+                env,
+                policy=None,
+                policy_kwargs=common_kwargs,
+                baseline="shared",
+                num_starts=args.group_size,
+                batch_size=args.batch_size,
+                train_data_size=args.train_data_size,
+                val_data_size=args.random_val_data_size,
+                test_data_size=args.random_test_data_size,
+                optimizer_kwargs={"lr": args.lr},
+                **data_kwargs,
+            )
+        policy = AttentionModelPolicy(env_name=env.name, **common_kwargs)
+        return POMO(
+            env,
+            policy=policy,
+            baseline="shared",
+            num_starts=args.group_size,
+            batch_size=args.batch_size,
+            train_data_size=args.train_data_size,
+            val_data_size=args.random_val_data_size,
+            test_data_size=args.random_test_data_size,
+            optimizer_kwargs={"lr": args.lr},
+        )
+
+    policy = AttentionModelPolicy(env_name=env.name, **common_kwargs)
+
+    if args.algo == "ppo":
+        return PPO(
+            env,
+            policy=policy,
+            clip_range=args.clip_range,
+            ppo_epochs=args.inner_epochs,
+            mini_batch_size=args.mini_batch_size,
+            entropy_lambda=args.entropy_lambda,
+            normalize_adv=args.normalize_adv,
+            max_grad_norm=args.max_grad_norm,
+            batch_size=args.batch_size,
+            train_data_size=args.train_data_size,
+            val_data_size=args.random_val_data_size,
+            test_data_size=args.random_test_data_size,
+            optimizer_kwargs={"lr": args.lr},
+            **data_kwargs,
+        )
+
+    if args.algo == "grpo_outcome":
+        return GRPO(
+            env,
+            policy=policy,
+            group_size=args.group_size,
+            clip_range=args.clip_range,
+            ppo_epochs=args.inner_epochs,
+            mini_batch_size=args.mini_batch_size,
+            entropy_lambda=args.entropy_lambda,
+            normalize_adv=args.normalize_adv,
+            max_grad_norm=args.max_grad_norm,
+            adv_std_min=args.adv_std_min,
+            rollout_temperature=args.T_init,
+            batch_size=args.batch_size,
+            train_data_size=args.train_data_size,
+            val_data_size=args.random_val_data_size,
+            test_data_size=args.random_test_data_size,
+            optimizer_kwargs={"lr": args.lr},
+            **data_kwargs,
+        )
+
+    if args.algo == "p3o":
+        return P3O(
+            env,
+            policy=policy,
+            clip_param=args.clip_range,
+            clip_version=args.p3o_clip_version,
+            p3o_epochs=args.inner_epochs,
+            mini_batch_size=args.mini_batch_size,
+            entropy_lambda=args.entropy_lambda,
+            normalize_adv=args.normalize_adv,
+            max_grad_norm=args.max_grad_norm,
+            rollout_temperature=args.T_init,
+            batch_size=args.batch_size,
+            train_data_size=args.train_data_size,
+            val_data_size=args.random_val_data_size,
+            test_data_size=args.random_test_data_size,
+            optimizer_kwargs={"lr": args.lr},
+            **data_kwargs,
+        )
+
+    raise ValueError(args.algo)
+
+
+def load_if_complete(run_dir: Path):
+    done_flag = run_dir / "DONE"
+    metrics_path = run_dir / "metrics.json"
+
+    if not (done_flag.exists() and metrics_path.exists()):
+        return None
+
+    try:
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[WARN] Ignoring incomplete/corrupt metrics file at {metrics_path}: {exc!r}", flush=True)
+        return None
+
+    required_keys = {
+        "algo",
+        "problem",
+        "size",
+        "seed",
+        "best_fixed_val_ckpt",
+        "fixed_test::test/reward",
+    }
+    missing = sorted(k for k in required_keys if k not in metrics)
+    if missing:
+        print(f"[WARN] Ignoring incomplete run at {run_dir}; missing keys: {missing}", flush=True)
+        return None
+
+    return metrics
+
+
+def list_candidate_checkpoints(run_dir: Path, checkpoint_cb: ModelCheckpoint) -> list[str]:
+    ckpt_dir = run_dir / "checkpoints"
+    ckpts = sorted(str(p) for p in ckpt_dir.glob("epoch=*.ckpt"))
+
+    last_ckpt = ckpt_dir / "last.ckpt"
+    if last_ckpt.exists():
+        ckpts.append(str(last_ckpt))
+
+    if checkpoint_cb.last_model_path:
+        ckpts.append(checkpoint_cb.last_model_path)
+
+    return list(dict.fromkeys([c for c in ckpts if c and Path(c).exists()]))
+
+
+def checkpoint_is_readable(path: Path) -> bool:
+    if not path.exists() or path.stat().st_size <= 0:
+        return False
+
+    try:
+        try:
+            torch.load(path, map_location="cpu", weights_only=False)
+        except TypeError:
+            torch.load(path, map_location="cpu")
+        return True
+    except Exception as exc:
+        print(f"[WARN] Ignoring unreadable checkpoint {path}: {exc!r}", flush=True)
+        return False
+
+
+def find_resume_checkpoint(run_dir: Path) -> Path | None:
+    ckpt_dir = run_dir / "checkpoints"
+
+    candidates = []
+
+    last_ckpt = ckpt_dir / "last.ckpt"
+    if last_ckpt.exists():
+        candidates.append(last_ckpt)
+
+    candidates.extend(
+        sorted(
+            ckpt_dir.glob("epoch=*.ckpt"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    )
+
+    seen = set()
+    for ckpt in candidates:
+        ckpt = ckpt.resolve()
+        if ckpt in seen:
+            continue
+        seen.add(ckpt)
+
+        if checkpoint_is_readable(ckpt):
+            return ckpt
+
+    return None
+
+
+def ensure_run_dir_writable(run_dir: Path) -> None:
+    probe_dirs = [
+        run_dir,
+        run_dir / "checkpoints",
+        run_dir / "logs",
+        run_dir / "fixed_eval",
+    ]
+
+    for d in probe_dirs:
+        d.mkdir(parents=True, exist_ok=True)
+        probe = d / ".write_probe"
+        with probe.open("w", encoding="utf-8") as f:
+            f.write("ok\n")
+        probe.unlink()
+
+    for csv_path in (run_dir / "logs").glob("**/*.csv"):
+        with csv_path.open("a", encoding="utf-8"):
+            pass
+
+
+def train_and_evaluate(args):
+    run_name = f"{args.algo}_{args.problem}{args.size}_s{args.seed}"
+    run_dir = Path(args.output_dir) / run_name
+    if not args.force:
+        cached = load_if_complete(run_dir)
+        if cached is not None:
+            print(f"[SKIP] {run_name} already completed")
+            return cached
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    ensure_run_dir_writable(run_dir)
+    L.seed_everything(args.seed, workers=True)
+
+    env = create_env(args.problem, args.size)
+    model = create_model(args, env)
+
+    callbacks = [
+        ModelCheckpoint(
+            dirpath=run_dir / "checkpoints",
+            monitor="val/reward",
+            mode="max",
+            save_top_k=args.save_top_k,
+            save_last=True,
+            filename="epoch={epoch:03d}-step={step}",
+            auto_insert_metric_name=False,
+        ),
+        LearningRateMonitor(logging_interval="epoch"),
+    ]
+
+    if not args.no_progress_bar:
+        callbacks.append(RichProgressBar())
+
+    if args.algo in {"grpo_outcome", "p3o"}:
+        callbacks.append(
+            TemperatureAnnealingCallback(
+                T_init=args.T_init,
+                T_final=args.T_final,
+                anneal_epochs=args.anneal_epochs,
+                schedule=args.temperature_schedule,
+            )
+        )
+
+    loggers = [
+        CSVLogger(save_dir=str(run_dir / "logs"), name="csv"),
+        TensorBoardLogger(save_dir=str(run_dir / "logs"), name="tb"),
+    ]
+
+    trainer = RL4COTrainer(
+        max_epochs=args.epochs,
+        accelerator=args.accelerator,
+        devices=args.devices,
+        precision=args.precision,
+        callbacks=callbacks,
+        logger=loggers,
+        default_root_dir=str(run_dir),
+        gradient_clip_val=args.max_grad_norm,
+        log_every_n_steps=args.log_every_n_steps,
+        enable_progress_bar=not args.no_progress_bar,
+        enable_model_summary=not args.no_model_summary,
+        num_sanity_val_steps=args.num_sanity_val_steps,
+    )
+
+    resume_ckpt = None if args.force else find_resume_checkpoint(run_dir)
+
+    resumed_from_ckpt = None
+    fit_skipped_because_already_complete = False
+
+    if resume_ckpt is not None:
+        ckpt_epoch, ckpt_global_step = get_checkpoint_epoch_and_step(resume_ckpt)
+        resumed_from_ckpt = str(resume_ckpt)
+
+        if ckpt_epoch >= args.epochs - 1:
+            print(
+                f"[POSTHOC] Found completed training checkpoint at {resume_ckpt} "
+                f"(epoch={ckpt_epoch}, global_step={ckpt_global_step}). "
+                "Skipping fit and continuing with fixed evaluation.",
+                flush=True,
+            )
+            fit_skipped_because_already_complete = True
+            train_wall_time_s = 0.0
+        else:
+            print(
+                f"[RESUME] Resuming training from {resume_ckpt} "
+                f"(epoch={ckpt_epoch}, global_step={ckpt_global_step})",
+                flush=True,
+            )
+
+            # IMPORTANT: allowlist all globals required by this trusted checkpoint
+            # before Lightning tries to restore it via ckpt_path.
+            allowlist_checkpoint_globals(resume_ckpt)
+
+            t0 = time.time()
+            trainer.fit(model, ckpt_path=str(resume_ckpt))
+            train_wall_time_s = time.time() - t0
+    else:
+        print("[START] No valid checkpoint found; starting training from scratch", flush=True)
+        t0 = time.time()
+        trainer.fit(model)
+        train_wall_time_s = time.time() - t0
+
+    fixed_dir = run_dir / "fixed_eval"
+    fixed_val_td = load_or_create_fixed_dataset(
+        env,
+        fixed_dir / f"val_seed{args.fixed_val_seed}.pt",
+        args.fixed_val_size,
+        args.fixed_val_seed,
+    )
+    fixed_test_td = load_or_create_fixed_dataset(
+        env,
+        fixed_dir / f"test_seed{args.fixed_test_seed}.pt",
+        args.fixed_test_size,
+        args.fixed_test_seed,
+    )
+
+    eval_workers = args.eval_num_workers if args.eval_num_workers is not None else args.num_workers
+
+    fixed_val_loader = build_loader_from_tensordict(
+        env,
+        fixed_val_td,
+        args.eval_batch_size,
+        eval_workers,
+        pin_memory=args.pin_memory,
+        persistent_workers=args.persistent_workers,
+        prefetch_factor=args.prefetch_factor,
+    )
+    fixed_test_loader = build_loader_from_tensordict(
+        env,
+        fixed_test_td,
+        args.eval_batch_size,
+        eval_workers,
+        pin_memory=args.pin_memory,
+        persistent_workers=args.persistent_workers,
+        prefetch_factor=args.prefetch_factor,
+    )
+
+    checkpoint_cb = next(cb for cb in callbacks if isinstance(cb, ModelCheckpoint))
+    candidate_ckpts = list_candidate_checkpoints(run_dir, checkpoint_cb)
+
+    best_fixed_ckpt, fixed_val_metrics = pick_best_checkpoint_on_fixed_val(
+        trainer, model, candidate_ckpts, fixed_val_loader
+    )
+
+    if best_fixed_ckpt is None:
+        best_fixed_ckpt = checkpoint_cb.best_model_path or checkpoint_cb.last_model_path or None
+        fixed_val_metrics = evaluate_checkpoint_on_loader(
+            trainer, model, best_fixed_ckpt, fixed_val_loader, phase="validate"
+        )
+
+    fixed_test_metrics = evaluate_checkpoint_on_loader(
+        trainer, model, best_fixed_ckpt, fixed_test_loader, phase="test"
+    )
+
+    result = {
+        "algo": args.algo,
+        "problem": args.problem,
+        "size": args.size,
+        "seed": args.seed,
+        "policy_mode": args.policy_mode,
+        "group_size": args.group_size,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "T_init": args.T_init,
+        "T_final": args.T_final,
+        "anneal_epochs": args.anneal_epochs,
+        "temperature_schedule": args.temperature_schedule,
+        "best_random_val_ckpt": checkpoint_cb.best_model_path,
+        "best_random_val_reward": to_float(checkpoint_cb.best_model_score),
+        "best_fixed_val_ckpt": best_fixed_ckpt,
+        "resumed_from_ckpt": resumed_from_ckpt,
+        "fit_skipped_because_already_complete": fit_skipped_because_already_complete,
+        "train_wall_time_s": train_wall_time_s,
+        **{f"fixed_val::{k}": to_float(v) for k, v in fixed_val_metrics.items()},
+        **{f"fixed_test::{k}": to_float(v) for k, v in fixed_test_metrics.items()},
+    }
+
+    if result.get("fixed_test::test/reward") is not None:
+        result["fixed_test_cost_estimate"] = -result["fixed_test::test/reward"]
+    if result.get("fixed_val::val/reward") is not None:
+        result["fixed_val_cost_estimate"] = -result["fixed_val::val/reward"]
+
+    save_json(run_dir / "config.json", vars(args))
+    save_json(run_dir / "metrics.json", result)
+    (run_dir / "DONE").write_text("ok\n", encoding="utf-8")
+
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return result
+
+
+def write_summary(output_dir: Path, rows: list[dict]):
+    if not rows:
+        return
+    keys = sorted({k for row in rows for k in row.keys()})
+    summary_path = output_dir / "summary.csv"
+    with summary_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Summary written to: {summary_path}")
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Full GPU benchmark for GRPO-outcome, P3O, and RL4CO baselines")
+    p.add_argument("--run_all", action="store_true")
+    p.add_argument("--algo", choices=ALGORITHMS, default="grpo_outcome")
+    p.add_argument("--problem", choices=["tsp", "cvrp"], default="tsp")
+    p.add_argument("--size", type=int, default=50)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", nargs="+", type=int, default=[42, 123])
+    p.add_argument("--epochs", type=int, default=100)
+    p.add_argument("--batch_size", type=int, default=256)
+
+    def _parse_int_or_float(x):
+        x = str(x)
+        if any(ch in x for ch in [".", "e", "E"]):
+            return float(x)
+        return int(x)
+
+    p.add_argument("--mini_batch_size", type=_parse_int_or_float, default=0.25)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--clip_range", type=float, default=0.2)
+    p.add_argument("--inner_epochs", type=int, default=2)
+    p.add_argument("--entropy_lambda", type=float, default=0.0)
+    p.add_argument("--normalize_adv", action="store_true")
+    p.add_argument("--max_grad_norm", type=float, default=1.0)
+    p.add_argument("--train_data_size", type=int, default=100_000)
+    p.add_argument("--random_val_data_size", type=int, default=10_000)
+    p.add_argument("--random_test_data_size", type=int, default=10_000)
+    p.add_argument("--fixed_val_size", type=int, default=10_000)
+    p.add_argument("--fixed_test_size", type=int, default=10_000)
+    p.add_argument("--fixed_val_seed", type=int, default=202611)
+    p.add_argument("--fixed_test_seed", type=int, default=202612)
+    p.add_argument("--eval_batch_size", type=int, default=1024)
+    p.add_argument("--num_workers", type=int, default=8)
+    p.add_argument("--eval_num_workers", type=int, default=4)
+    p.add_argument("--pin_memory", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--persistent_workers", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--prefetch_factor", type=int, default=2)
+
+    p.add_argument("--group_size", type=int, default=4)
+    p.add_argument("--adv_std_min", type=float, default=1e-3)
+    p.add_argument("--p3o_clip_version", choices=["v1", "v2"], default="v2")
+
+    p.add_argument("--T_init", type=float, default=2.0)
+    p.add_argument("--T_final", type=float, default=1.0)
+    p.add_argument("--anneal_epochs", type=int, default=None)
+    p.add_argument("--temperature_schedule", choices=["linear", "cosine", "exponential"], default="linear")
+
+    p.add_argument("--embed_dim", type=int, default=128)
+    p.add_argument("--num_encoder_layers", type=int, default=6)
+    p.add_argument("--num_heads", type=int, default=8)
+    p.add_argument("--policy_mode", choices=["shared_backbone", "method_default"], default="shared_backbone")
+
+    p.add_argument("--save_top_k", type=int, default=3)
+    p.add_argument("--output_dir", type=str, default="outputs/pairwise_article_benchmark")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--accelerator", type=str, default="gpu" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--devices", type=int, default=1)
+    p.add_argument("--precision", type=str, default="16-mixed" if torch.cuda.is_available() else "32-true")
+    p.add_argument("--log_every_n_steps", type=int, default=50)
+    
+    p.add_argument("--torch_num_threads", type=int, default=4)
+    p.add_argument("--torch_interop_threads", type=int, default=2)
+    p.add_argument("--omp_num_threads", type=int, default=1)
+    p.add_argument("--matmul_precision", choices=["default", "highest", "high", "medium"], default="high")
+    p.add_argument("--no_progress_bar", action="store_true")
+    p.add_argument("--no_model_summary", action="store_true")
+    p.add_argument("--num_sanity_val_steps", type=int, default=0)
+    
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    register_torch_safe_globals()
+    configure_runtime(args)
+    if args.anneal_epochs is None:
+        args.anneal_epochs = max(10, int(round(0.3 * args.epochs)))
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.run_all:
+        rows = []
+        total = len(ALGORITHMS) * len(PROBLEMS) * len(args.seeds)
+        done = 0
+        for algo in ALGORITHMS:
+            for problem, size in PROBLEMS:
+                for seed in args.seeds:
+                    done += 1
+                    print(f"\n{'=' * 80}\n[{done}/{total}] {algo} on {problem}-{size} seed={seed}\n{'=' * 80}")
+                    local_args = argparse.Namespace(**vars(args))
+                    local_args.algo = algo
+                    local_args.problem = problem
+                    local_args.size = size
+                    local_args.seed = seed
+                    rows.append(train_and_evaluate(local_args))
+        write_summary(output_dir, rows)
+    else:
+        train_and_evaluate(args)
+
+
+if __name__ == "__main__":
+    main()
